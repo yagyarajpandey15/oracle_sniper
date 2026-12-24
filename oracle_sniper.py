@@ -17,6 +17,7 @@ import re
 import smtplib
 import sys
 import time
+import uuid
 from email.message import EmailMessage
 
 import oci
@@ -105,25 +106,28 @@ OCI_CONFIG = {
 if env("OCI_KEY_PASSPHRASE"):
     OCI_CONFIG["pass_phrase"] = env("OCI_KEY_PASSPHRASE")
 
-COMPARTMENT = env("OCI_COMPARTMENT_OCID", TENANCY)
+COMPARTMENT = env("OCI_COMPARTMENT_OCID", required=True)
+APPROVED = env("PROVISION_APPROVED", "false").lower() == "true"
 SSH_PUBLIC_KEY = env("SSH_PUBLIC_KEY", required=True)
 if "PRIVATE KEY" in SSH_PUBLIC_KEY or not SSH_PUBLIC_KEY.startswith(("ssh-", "ecdsa-")):
     fail("SSH_PUBLIC_KEY must be the contents of your .pub file (starts with 'ssh-rsa'). "
          "It looks like a private key was pasted - never use the private key here.")
 
-SUBNET_OCID = env("OCI_SUBNET_OCID")                  # auto-detected if empty
-IMAGE_OCID = env("OCI_IMAGE_OCID")                    # auto-detected if empty
+SUBNET_OCID = env("OCI_SUBNET_OCID", required=True)
+NSG_OCID = env("OCI_NSG_OCID")
+IMAGE_OCID = env("OCI_IMAGE_OCID", required=True)
 AVAILABILITY_DOMAIN = env("OCI_AVAILABILITY_DOMAIN")  # auto-detected if empty
 
 SHAPE = env("SHAPE", "VM.Standard.A1.Flex")
 # Tried in order on every attempt: biggest free size first, then smaller ones.
-SHAPE_CONFIGS = parse_shapes(env("SHAPE_CONFIGS", "2:12,1:6"))
+SHAPE_CONFIGS = parse_shapes(env("SHAPE_CONFIGS", "2:12"))
 # Fixed shapes (e.g. VM.Standard.E2.1.Micro) take no size; try them once per attempt.
 IS_FLEX = SHAPE.endswith(".Flex")
 if not IS_FLEX:
     SHAPE_CONFIGS = [(0, 0)]
 BOOT_VOLUME_GB = int(env("BOOT_VOLUME_GB", "100"))
-DISPLAY_NAME = env("DISPLAY_NAME", "free-arm-server")
+DISPLAY_NAME = env("DISPLAY_NAME", "syventro-production")
+SECONDARY_VOLUME_GB = int(env("SECONDARY_VOLUME_GB", "100"))
 OS_NAME = env("OS_NAME", "Canonical Ubuntu")
 OS_VERSION = env("OS_VERSION", "24.04")
 
@@ -137,6 +141,12 @@ SMTP_PASS = env("SMTP_PASS")
 EMAIL_TO = env("EMAIL_TO", SMTP_USER)
 
 NO_RETRY = oci.retry.NoneRetryStrategy()
+if (OCI_CONFIG["region"] != "ap-mumbai-1" or SHAPE != "VM.Standard.A1.Flex"
+        or SHAPE_CONFIGS != [(2.0, 12.0)] or DISPLAY_NAME != "syventro-production"
+        or BOOT_VOLUME_GB != 100 or SECONDARY_VOLUME_GB != 100):
+    fail("Configuration differs from the approved Syventro Mumbai 2/12, 100+100 GB plan.")
+if RETRY_INTERVAL < 60 or not 0 < RUN_MINUTES <= 25:
+    fail("Retry interval must be at least 60 seconds and run duration 1–25 minutes.")
 
 # --------------------------------------------------------------------------- #
 # Helpers
@@ -182,10 +192,10 @@ def find_existing_instance(compute):
     instances = oci.pagination.list_call_get_all_results(
         compute.list_instances, compartment_id=COMPARTMENT, display_name=DISPLAY_NAME
     ).data
-    for inst in instances:
-        if inst.lifecycle_state not in ("TERMINATED", "TERMINATING"):
-            return inst
-    return None
+    active = [i for i in instances if i.lifecycle_state != "TERMINATED"]
+    if len(active) > 1:
+        fail("Multiple matching instances; inspect OCI before proceeding.")
+    return active[0] if active else None
 
 
 def pick_availability_domain(identity):
@@ -198,21 +208,38 @@ def pick_availability_domain(identity):
     return ads[0].name
 
 
-def pick_subnet(network):
-    if SUBNET_OCID:
-        return SUBNET_OCID
-    subnets = oci.pagination.list_call_get_all_results(
-        network.list_subnets, compartment_id=COMPARTMENT, lifecycle_state="AVAILABLE"
-    ).data
-    public = [s for s in subnets if not s.prohibit_public_ip_on_vnic]
-    # A public subnet is only reachable if its route table points at an internet gateway.
-    usable = [s for s in public if has_internet_route(network, s.route_table_id)]
-    if not usable:
-        fail("No public subnet with an internet gateway found. In the OCI console: "
-             "Networking > Virtual Cloud Networks > Start VCN Wizard > "
-             "'Create VCN with Internet Connectivity'.")
-    log(f"Internet-connected public subnet found ({len(usable)} available, using the first).")
-    return usable[0].id
+def production_target(identity, compute, network):
+    compartment = identity.get_compartment(COMPARTMENT).data
+    if compartment.name.lower() != "syventro-production" or compartment.lifecycle_state != "ACTIVE":
+        fail("Configured compartment is not the active Syventro-Production compartment.")
+    regions = identity.list_region_subscriptions(TENANCY).data
+    if not any(r.region_name == OCI_CONFIG["region"] and r.is_home_region for r in regions):
+        fail("Mumbai is not the tenancy home region; Always Free eligibility is not assured.")
+    subnet = network.get_subnet(SUBNET_OCID).data
+    vcn = network.get_vcn(subnet.vcn_id).data
+    if (subnet.compartment_id != COMPARTMENT or subnet.display_name != "syventro-public-subnet"
+            or vcn.display_name != "syventro-vcn" or subnet.lifecycle_state != "AVAILABLE"
+            or subnet.prohibit_public_ip_on_vnic or subnet.prohibit_internet_ingress
+            or not has_internet_route(network, subnet.route_table_id)):
+        fail("Configured subnet is not the existing internet-connected Syventro public subnet.")
+    if NSG_OCID:
+        groups = [network.get_network_security_group(NSG_OCID).data]
+    else:
+        groups = oci.pagination.list_call_get_all_results(network.list_network_security_groups,
+            compartment_id=COMPARTMENT, vcn_id=subnet.vcn_id).data
+    groups = [g for g in groups if g.display_name == "syventro-production-nsg"
+              and g.vcn_id == subnet.vcn_id and g.compartment_id == COMPARTMENT
+              and g.lifecycle_state == "AVAILABLE"]
+    if len(groups) != 1:
+        fail("Expected exactly one existing Syventro production NSG.")
+    image = compute.get_image(IMAGE_OCID).data
+    if not image.display_name.startswith("Canonical-Ubuntu-24.04-aarch64-"):
+        fail("Configured image is not the Ubuntu 24.04 ARM image.")
+    ad = subnet.availability_domain or pick_availability_domain(identity)
+    if AVAILABILITY_DOMAIN and ad != AVAILABILITY_DOMAIN:
+        fail("Configured availability domain does not match the subnet.")
+    log("Validated existing production compartment, public subnet, NSG, ARM image and home region.")
+    return ad, subnet.id, groups[0].id, image.id
 
 
 def has_internet_route(network, route_table_id):
@@ -222,26 +249,6 @@ def has_internet_route(network, route_table_id):
         return False
     return any(r.network_entity_id and r.network_entity_id.startswith("ocid1.internetgateway")
                and r.destination == "0.0.0.0/0" for r in rules)
-
-
-def pick_image(compute):
-    if IMAGE_OCID:
-        return IMAGE_OCID
-    images = compute.list_images(
-        compartment_id=COMPARTMENT,
-        operating_system=OS_NAME,
-        operating_system_version=OS_VERSION,
-        shape=SHAPE,
-        sort_by="TIMECREATED",
-        sort_order="DESC",
-    ).data
-    preferred = [i for i in images if "minimal" not in i.display_name.lower()
-                 and "gpu" not in i.display_name.lower()]
-    chosen = (preferred or images or [None])[0]
-    if chosen is None:
-        fail(f"No image found for {OS_NAME} {OS_VERSION} on {SHAPE}. Set OCI_IMAGE_OCID.")
-    log(f"Using image: {chosen.display_name}")  # public Oracle image name, not secret
-    return chosen.id
 
 
 def public_ip_of(compute, network, instance_id):
@@ -267,6 +274,70 @@ def wait_until_running(compute, instance_id, timeout=600):
     return state
 
 
+def ensure_secondary_volume(compute, storage, instance):
+    """Reuse one named disk and attachment; never delete, resize, or format anything."""
+    name = DISPLAY_NAME + "-backup"
+    vols = oci.pagination.list_call_get_all_results(storage.list_volumes,
+        compartment_id=COMPARTMENT, availability_domain=instance.availability_domain).data
+    matches = [v for v in vols if v.display_name == name and v.lifecycle_state != "TERMINATED"]
+    if len(matches) > 1:
+        fail("Multiple matching secondary disks; manual review required.")
+    if matches:
+        vol = matches[0]
+        if int(vol.size_in_gbs) != SECONDARY_VOLUME_GB:
+            fail("Existing secondary disk has an unexpected size.")
+    else:
+        vol = storage.create_volume(oci.core.models.CreateVolumeDetails(
+            compartment_id=COMPARTMENT, availability_domain=instance.availability_domain,
+            display_name=name, size_in_gbs=SECONDARY_VOLUME_GB, vpus_per_gb=10,
+            is_auto_tune_enabled=False), retry_strategy=NO_RETRY,
+            opc_retry_token=str(uuid.uuid4())).data
+        log("Secondary disk creation accepted.")
+    vol = oci.wait_until(storage, storage.get_volume(vol.id), "lifecycle_state", "AVAILABLE",
+                         max_wait_seconds=300).data
+    attachments = oci.pagination.list_call_get_all_results(compute.list_volume_attachments,
+        compartment_id=COMPARTMENT, volume_id=vol.id).data
+    active = [a for a in attachments if a.lifecycle_state != "DETACHED"]
+    if active:
+        if len(active) != 1 or active[0].instance_id != instance.id:
+            fail("Secondary disk is attached elsewhere or has conflicting attachments.")
+        attachment = active[0]
+    else:
+        attachment = compute.attach_volume(oci.core.models.AttachParavirtualizedVolumeDetails(
+            instance_id=instance.id, volume_id=vol.id, is_read_only=False,
+            is_shareable=False, is_pv_encryption_in_transit_enabled=True),
+            retry_strategy=NO_RETRY, opc_retry_token=str(uuid.uuid4())).data
+    oci.wait_until(compute, compute.get_volume_attachment(attachment.id), "lifecycle_state",
+                   "ATTACHED", max_wait_seconds=300)
+    log("100 GB secondary disk attached (not formatted or mounted).")
+
+
+def finish_instance(compute, network, storage, inst, subnet_id, nsg_id):
+    state = wait_until_running(compute, inst.id)
+    if state != "RUNNING":
+        log("Instance not RUNNING; leaving resources untouched for next run.")
+        return
+    inst = compute.get_instance(inst.id).data
+    if (inst.shape != SHAPE or inst.shape_config.ocpus != 2
+            or inst.shape_config.memory_in_gbs != 12):
+        fail("Existing instance has unexpected shape or size; not modifying it.")
+    atts = compute.list_vnic_attachments(compartment_id=COMPARTMENT, instance_id=inst.id).data
+    vnics = [network.get_vnic(a.vnic_id).data for a in atts if a.lifecycle_state == "ATTACHED"]
+    if not any(v.is_primary and v.subnet_id == subnet_id and nsg_id in (v.nsg_ids or []) for v in vnics):
+        fail("Instance primary VNIC does not match production subnet and NSG; manual review required.")
+    boots = oci.pagination.list_call_get_all_results(compute.list_boot_volume_attachments,
+        availability_domain=inst.availability_domain, compartment_id=COMPARTMENT, instance_id=inst.id).data
+    boots = [b for b in boots if b.lifecycle_state == "ATTACHED"]
+    if len(boots) != 1 or int(storage.get_boot_volume(boots[0].boot_volume_id).data.size_in_gbs) != BOOT_VOLUME_GB:
+        fail("Existing boot volume is not the expected 100 GB; manual review required.")
+    ensure_secondary_volume(compute, storage, inst)
+    ip = public_ip_of(compute, network, inst.id)
+    mask(ip)
+    log("SUCCESS: production instance RUNNING and secondary disk attached.")
+    send_email("Syventro instance ready", f"Public IP: {ip or 'check OCI Console'}\nOCID: {inst.id}")
+    set_github_output("done", "true")
+
+
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
@@ -277,20 +348,27 @@ def run():
     compute = oci.core.ComputeClient(OCI_CONFIG)
     network = oci.core.VirtualNetworkClient(OCI_CONFIG)
 
-    if find_existing_instance(compute):
-        log("Instance already exists. Nothing to do.")
-        set_github_output("done", "true")
+    storage = oci.core.BlockstorageClient(OCI_CONFIG)
+    ad, subnet_id, nsg_id, image_id = production_target(identity, compute, network)
+    existing = find_existing_instance(compute)
+    if not APPROVED:
+        log("Read-only validation complete. Verify tenancy-wide usage, pricing, and stop other retry jobs before setting PROVISION_APPROVED=true.")
+        return
+    if existing:
+        log("Existing matching instance found; checking readiness and secondary disk.")
+        finish_instance(compute, network, storage, existing, subnet_id, nsg_id)
         return
 
-    ad = pick_availability_domain(identity)
-    subnet_id = pick_subnet(network)
-    image_id = pick_image(compute)
     sizes = ", ".join(f"{o:g} OCPU/{m:g} GB" for o, m in SHAPE_CONFIGS) if IS_FLEX else "fixed size"
     log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes}")
 
     deadline = time.time() + RUN_MINUTES * 60
     attempt = 0
     while True:
+        existing = find_existing_instance(compute)
+        if existing:
+            finish_instance(compute, network, storage, existing, subnet_id, nsg_id)
+            return
         attempt += 1
         wait = RETRY_INTERVAL
         limit_hits = 0
@@ -306,24 +384,23 @@ def run():
                     ocpus=ocpus, memory_in_gbs=mem
                 ) if IS_FLEX else None,
                 source_details=oci.core.models.InstanceSourceViaImageDetails(
-                    image_id=image_id, boot_volume_size_in_gbs=BOOT_VOLUME_GB
+                    image_id=image_id, boot_volume_size_in_gbs=BOOT_VOLUME_GB, boot_volume_vpus_per_gb=10
                 ),
                 create_vnic_details=oci.core.models.CreateVnicDetails(
-                    subnet_id=subnet_id, assign_public_ip=True
+                    subnet_id=subnet_id, assign_public_ip=True, nsg_ids=[nsg_id]
                 ),
                 metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
             )
             try:
-                inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
+                inst = compute.launch_instance(details, retry_strategy=NO_RETRY, opc_retry_token=str(uuid.uuid4())).data
             except oci.exceptions.ServiceError as err:
-                if is_capacity_error(err):
-                    log(f"#{attempt} {size}: out of capacity")
-                    time.sleep(3)
-                    continue
                 if err.status == 429:
                     log(f"#{attempt} rate limited (429) - backing off")
-                    wait = RETRY_INTERVAL * 3
+                    wait = max(RETRY_INTERVAL * 3, 300)
                     break
+                if is_capacity_error(err):
+                    log(f"#{attempt} {size}: out of capacity")
+                    continue
                 if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
                     # Quota partly used elsewhere? A smaller size may still fit.
                     log(f"#{attempt} {size}: service limit exceeded")
@@ -340,30 +417,8 @@ def run():
                 raise
 
             mask(inst.id)
-            log(f"Launch accepted with {size}! Waiting for RUNNING...")
-            state = wait_until_running(compute, inst.id)
-            if state in ("TERMINATED", "TERMINATING"):
-                log(f"Instance went to {state} (capacity reclaimed). Retrying.")
-                continue
-
-            ip = public_ip_of(compute, network, inst.id)
-            mask(ip)
-            ip_text = ip or "(not assigned yet - check the console)"
-            log(f"SUCCESS: instance is {state}. Details sent by email (not logged).")
-            send_email(
-                "OCI instance created",
-                f"Your Oracle Cloud instance is ready.\n\n"
-                f"Name:      {DISPLAY_NAME}\n"
-                f"Shape:     {SHAPE} ({size} RAM)\n"
-                f"Region:    {OCI_CONFIG['region']}\n"
-                f"State:     {state}\n"
-                f"Public IP: {ip_text}\n"
-                f"OCID:      {inst.id}\n\n"
-                f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
-                f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
-                f"The GitHub workflow will now disable itself.\n",
-            )
-            set_github_output("done", "true")
+            log(f"Launch accepted with {size}; checking readiness.")
+            finish_instance(compute, network, storage, inst, subnet_id, nsg_id)
             return
 
         if time.time() + wait > deadline:

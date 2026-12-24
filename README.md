@@ -1,4 +1,13 @@
-# OCI Free ARM Instance Sniper
+# OCI Free ARM Instance Sniper — Syventro Production
+
+## Syventro production configuration (required)
+
+This checkout is intentionally restricted to Mumbai (`ap-mumbai-1`), `syventro-production`, `VM.Standard.A1.Flex`, 2 OCPU / 12 GB, and 100 GB boot + 100 GB secondary block volume. It validates and reuses the existing `Syventro-Production` compartment, `syventro-vcn`, `syventro-public-subnet` and `syventro-production-nsg`. It will not create new networks, delete resources, resize disks, format filesystems, or use a smaller fallback.
+
+Set the existing compartment, subnet and Ubuntu ARM image OCIDs in GitHub Actions secrets. `OCI_NSG_OCID` is optional; if omitted exactly one matching NSG must exist. The OCI API key and fingerprint must be configured securely. `DISPLAY_NAME=syventro-production`, `SHAPE_CONFIGS=2:12`, and `BOOT_VOLUME_GB=100` must match the plan. `SECONDARY_VOLUME_GB=100` is the default.
+
+Run the workflow with `PROVISION_APPROVED` unset first (read-only validation). Verify home-region free-tier eligibility, total tenancy-wide monthly A1 and block-storage consumption, backup and public networking charges, and stop any other competing provisioning scripts before setting the repository variable `PROVISION_APPROVED=true`. The script cannot independently guarantee zero billing. It reuses an existing matching instance and attaches a named secondary disk; it does not mount or format the disk. Check the OCI Console for the resulting resources. The original generic setup notes below are retained for context; production restrictions above override them.
+
 
 Oracle Cloud's **Always Free ARM instance** (`VM.Standard.A1.Flex`, up to 2 OCPU / 12 GB RAM)
 is often unavailable in popular regions such as Mumbai, Hyderabad, Frankfurt or Ashburn,
